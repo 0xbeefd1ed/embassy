@@ -177,6 +177,12 @@ struct IsoRing {
     /// An [`OtgPipeWriter`]: the stream fills slot `head`, descriptors send slots
     /// `tail..arm`, and slots `arm..head` are queued.
     out: UnsafeCell<bool>,
+    /// A bulk IN stream. `done_frame` is then the index of the oldest armed descriptor.
+    bulk: UnsafeCell<bool>,
+    /// Bulk IN stream: the channel is enabled. It halts when it runs out of descriptors.
+    running: UnsafeCell<bool>,
+    /// Bulk IN stream: how often in a row the channel halted for a transaction error.
+    errors: UnsafeCell<u8>,
 }
 
 impl IsoRing {
@@ -205,6 +211,9 @@ impl IsoRing {
             armed: UnsafeCell::new(0),
             batch: UnsafeCell::new(1),
             out: UnsafeCell::new(false),
+            bulk: UnsafeCell::new(false),
+            running: UnsafeCell::new(false),
+            errors: UnsafeCell::new(0),
         }
     }
 }
@@ -659,6 +668,9 @@ where
                 let ch_state = &state.channels[ch];
                 if ch_state.ring.active.load(Ordering::Acquire) {
                     match mode {
+                        DMA_DESC if unsafe { *ch_state.ring.bulk.get() } => unsafe {
+                            bulk_event(r, ch, ch_state, events)
+                        },
                         DMA_DESC => unsafe { ring_event_desc(r, ch, ch_state, events) },
                         DMA_BUFFER => unsafe { ring_event_dma(r, ch, ch_state, events) },
                         _ => unsafe { ring_event(r, ch, ch_state, events) },
@@ -1150,13 +1162,168 @@ unsafe fn ring_event_desc(r: Otg, ch: usize, state: &ChannelState, events: u16) 
     }
 }
 
-/// The error of a stream that the interrupt handler stopped (see [`ring_event_desc`]):
-/// [`PipeError::Disconnected`], which ends a stream.
+/// The error of a stream that the interrupt handler stopped (see [`ring_event_desc`] and
+/// [`bulk_event`]): [`PipeError::Disconnected`], which ends a stream.
 fn stopped_error(state: &ChannelState) -> PipeError {
-    if state.result.load(Ordering::Acquire) & EV_AHBERR != 0 {
+    let events = state.result.load(Ordering::Acquire);
+    if events & EV_AHBERR != 0 {
         error!("otg-host: DMA AHB error, is the ring in memory the DMA can reach?");
+    } else if events & EV_STALL != 0 {
+        error!("otg-host: the device stalled the endpoint of a bulk stream");
+    } else if events & (EV_XCS_XACT | EV_TXERR | EV_BBERR | EV_DTERR) != 0 {
+        error!("otg-host: a bulk stream failed: {}", events);
     }
     PipeError::Disconnected
+}
+
+/// Descriptors of the list of a bulk IN stream, one per packet: the most that the core takes.
+const BULK_DESC_LIST: u16 = 64;
+/// Bulk IN stream: descriptors that are armed together. They fill a cache line, so writing them
+/// back doesn't overwrite what the core wrote to others.
+const BULK_BATCH: u16 = (DataCache::LINE / 8) as u16;
+
+/// Bulk IN stream: slots that are free to be armed. One slot always stays free.
+unsafe fn bulk_free_slots(ring: &IsoRing) -> u16 {
+    unsafe {
+        let slots = *ring.slots.get();
+        (ring.tail.load(Ordering::Acquire) + slots - *ring.arm.get() - 1) % slots
+    }
+}
+
+/// Invalidate `count` slots from slot `first` on. Each cache operation has a fixed cost that is high
+/// next to that of a packet, so this uses as few as possible.
+unsafe fn invalidate_slots(ring: &IsoRing, first: u16, count: u16) {
+    unsafe {
+        let slot_size = *ring.slot_size.get() as usize;
+        let to_end = count.min(*ring.slots.get() - first);
+        let cache = *ring.cache.get();
+        cache.invalidate(
+            (*ring.base.get()).add(first as usize * slot_size),
+            to_end as usize * slot_size,
+        );
+        cache.invalidate(*ring.base.get(), (count - to_end) as usize * slot_size);
+    }
+}
+
+/// Bulk IN stream: arm descriptors with the free slots, a batch at a time, and enable the channel
+/// if it has halted.
+///
+/// The core works through the list on its own, and starts over at its end. It halts at a
+/// descriptor that isn't armed, so while the ring is full the device waits: nothing is lost.
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring active.
+unsafe fn bulk_fill(r: Otg, ch: usize, ring: &IsoRing) {
+    unsafe {
+        let slots = *ring.slots.get();
+        let slot_size = *ring.slot_size.get() as usize;
+        let size = *ring.transfer_size.get() as u32;
+        let desc = *ring.desc.get();
+        let cache = *ring.cache.get();
+        while *ring.armed.get() + BULK_BATCH <= BULK_DESC_LIST && bulk_free_slots(ring) >= BULK_BATCH {
+            let first = (*ring.done_frame.get() + *ring.armed.get()) % BULK_DESC_LIST;
+            // The slots are free, so whatever the cache holds of them is stale.
+            invalidate_slots(ring, *ring.arm.get(), BULK_BATCH);
+            for index in first..first + BULK_BATCH {
+                let arm = *ring.arm.get();
+                *ring.arm.get() = (arm + 1) % slots;
+                let slot = (*ring.base.get()).add(arm as usize * slot_size);
+                let d = desc.add(index as usize * 2);
+                d.add(1).write_volatile(slot.add(SLOT_HEADER) as u32);
+                // One interrupt per batch, and the core adds one for each short packet, which ends a
+                // transfer. A full packet can end one too: `IsoReader::next` looks for those.
+                let ioc = if index == first + BULK_BATCH - 1 { DESC_IOC } else { 0 };
+                d.write_volatile(DESC_A | ioc | size);
+            }
+            cache.clean(desc.add(first as usize * 2) as *const u8, BULK_BATCH as usize * 8);
+            *ring.armed.get() += BULK_BATCH;
+        }
+        if !*ring.running.get() && *ring.armed.get() > 0 {
+            *ring.running.get() = true;
+            // HCTSIZ still holds the data PID of the next packet.
+            r.hctsiz(ch).modify(|w| {
+                w.set_ntdl((BULK_DESC_LIST - 1) as u8);
+                w.set_schedinfo(0);
+            });
+            let next = desc.add(*ring.done_frame.get() as usize * 2);
+            r.hcdma(ch).write_value(crate::otg_v1::regs::Hcdma(next as u32));
+            r.hcchar(ch).modify(|w| {
+                w.set_chena(true);
+                w.set_chdis(false);
+            });
+        }
+    }
+}
+
+/// Bulk IN stream: handle the channel events of channel `ch`, which can be none: hand the packets
+/// that came in to the stream, and arm their descriptors again.
+///
+/// The core retries NAKs and transaction errors by itself, and halts the channel after three
+/// errors in a row. The packet is not lost then, so it is asked for again a few times. After any
+/// other error the stream ends for its caller, with [`PipeError::Disconnected`].
+///
+/// # Safety
+/// Must be called from the interrupt handler, or with interrupts disabled, with the ring active.
+unsafe fn bulk_event(r: Otg, ch: usize, state: &ChannelState, events: u16) {
+    let ring = &state.ring;
+    unsafe {
+        let slots = *ring.slots.get();
+        let slot_size = *ring.slot_size.get() as usize;
+        let size = *ring.transfer_size.get() as u32;
+        let cache = *ring.cache.get();
+        let desc = *ring.desc.get();
+        let done = *ring.done_frame.get();
+        let mut packets = 0;
+        let status = |packets: u16| desc.add(((done + packets) % BULK_DESC_LIST) as usize * 2);
+        while packets < *ring.armed.get() {
+            // One operation gets the CPU a whole cache line of descriptors. If the core gets to
+            // more of them after that, the next interrupt hands those over.
+            if packets == 0 || (done + packets) % BULK_BATCH == 0 {
+                cache.invalidate(status(packets) as *const u8, 8);
+            }
+            if status(packets).read_volatile() & (DESC_A | DESC_STS_MASK) != 0 {
+                break;
+            }
+            packets += 1;
+        }
+        let first = ring.head.load(Ordering::Relaxed);
+        let head = (first + packets) % slots;
+        if packets > 0 {
+            // Drop what the CPU may have fetched of the packets while the DMA wrote.
+            invalidate_slots(ring, first, packets);
+            for packet in 0..packets {
+                let slot = (*ring.base.get()).add(((first + packet) % slots) as usize * slot_size);
+                (slot as *mut u32).write(size - (status(packet).read_volatile() & DESC_NBYTES_MASK).min(size));
+            }
+            *ring.done_frame.get() = (done + packets) % BULK_DESC_LIST;
+            *ring.armed.get() -= packets;
+            *ring.errors.get() = 0;
+            ring.head.store(head, Ordering::Release);
+            state.waker.wake();
+        }
+
+        // The core also stops at a descriptor that isn't armed, and then only reports that (BNA), not
+        // a halt (seen on the ESP32-P4). Without events, the reader looks after a stream that got
+        // stuck for any other reason.
+        let stopped = events & (EV_CHH | EV_BNA) != 0 || events == 0;
+        if stopped && *ring.running.get() && !r.hcchar(ch).read().chena() {
+            *ring.running.get() = false;
+            let d = (*ring.desc.get()).add(*ring.done_frame.get() as usize * 2);
+            if *ring.armed.get() > 0 && d.read_volatile() & DESC_STS_MASK != 0 {
+                // The core gave up on this descriptor, so it isn't active any more.
+                *ring.errors.get() += 1;
+                d.write_volatile(DESC_A | d.read_volatile() & DESC_IOC | size);
+                cache.clean(d as *const u8, 8);
+            }
+            if events & (EV_STALL | EV_BBERR | EV_DTERR | EV_AHBERR) != 0 || *ring.errors.get() > MAX_XACT_ERRORS {
+                ring.active.store(false, Ordering::Release);
+                state.result.fetch_or(events, Ordering::Release);
+                state.waker.wake();
+                return;
+            }
+        }
+        bulk_fill(r, ch, ring);
+    }
 }
 
 /// Isochronous IN stream in descriptor DMA mode: descriptors per batch, for a service interval
@@ -3373,7 +3540,10 @@ where
         T: pipe::IsBulkOrIsochronous,
         D: pipe::IsIn,
     {
-        if T::ep_type() != EndpointType::Isochronous {
+        let slot_size = (SLOT_HEADER + self.max_packet_size as usize).next_multiple_of(DataCache::LINE);
+        // Room for the list, wherever the ring starts, and for two batches of packets.
+        let streams = ring.len() >= 2 * BULK_DESC_LIST as usize * 8 + (2 * BULK_BATCH as usize + 2) * slot_size;
+        if T::ep_type() != EndpointType::Isochronous && !(self.dma_mode() == DMA_DESC && streams) {
             let max_len = self.max_packet_size as usize;
             return Ok(OtgPipeReader(ReaderKind::Request(UsbPipeRequestReader::new(
                 self, ring, max_len,
@@ -3435,8 +3605,14 @@ const MAX_XACT_ERRORS: u8 = 3;
 /// Frame numbers wrap around at this (HFNUM.FRNUM).
 /// Bulk or isochronous IN stream of the OTG host, see [`UsbPipe::into_reader`].
 ///
-/// On a bulk pipe, each [`next`](UsbPipeReader::next) is one
-/// [`request_in`](UsbPipe::request_in), as with [`UsbPipeRequestReader`]. The rest is about
+/// On a bulk pipe in descriptor DMA mode, the core receives on its own from a list of 64
+/// descriptors, which takes 512 bytes from the start of the ring, aligned to its size. Each packet
+/// gets a slot of its max packet size plus 4 bytes, rounded up to a multiple of 64. While no slots
+/// are free the core does not ask the device for more, so nothing is lost. The ring needs room for
+/// 1 KB and 18 slots.
+///
+/// On a bulk pipe in the other modes, or with a smaller ring, each [`next`](UsbPipeReader::next) is
+/// one [`request_in`](UsbPipe::request_in), as with [`UsbPipeRequestReader`]. The rest is about
 /// isochronous pipes.
 ///
 /// The packets land in the slots of the ring. Each slot takes the bytes of one service interval
@@ -3490,7 +3666,8 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> UsbPipeRead
     }
 }
 
-/// The isochronous part of [`OtgPipeReader`].
+/// The part of [`OtgPipeReader`] that receives from the interrupt handler: on isochronous pipes, and
+/// in descriptor DMA mode on bulk pipes.
 struct IsoReader<'d, 'r, T, D, M>
 where
     T: pipe::IsBulkOrIsochronous,
@@ -3522,6 +3699,10 @@ where
 unsafe impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex + Send> Send for IsoReader<'_, '_, T, D, M> {}
 
 impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> IsoReader<'d, 'r, T, D, M> {
+    fn bulk() -> bool {
+        T::ep_type() == EndpointType::Bulk
+    }
+
     fn new(pipe: Channel<'d, T, D, M>, ring: &'r mut [u8]) -> Result<Self, HostError> {
         // Slot headers are written as words. In DMA mode, a slot is whole cache lines, so
         // invalidating it doesn't touch its neighbors.
@@ -3532,7 +3713,18 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> Iso
         // that descriptors receive into while no slot is free.
         let (mut desc, mut n_desc, mut discard) = (core::ptr::null_mut(), 0, core::ptr::null_mut());
         let mut ring = ring;
-        if pipe.dma_mode() == DMA_DESC {
+        if Self::bulk() {
+            // No discard buffer: the device waits until a slot is free.
+            n_desc = BULK_DESC_LIST;
+            let list = n_desc as usize * 8;
+            let skip = ring.as_ptr().align_offset(list);
+            if ring.len() < skip + list {
+                return Err(HostError::InsufficientMemory);
+            }
+            let (head, rest) = core::mem::take(&mut ring).split_at_mut(skip + list);
+            desc = head[skip..].as_mut_ptr() as *mut u32;
+            ring = rest;
+        } else if pipe.dma_mode() == DMA_DESC {
             n_desc = if pipe.high_speed() {
                 DESC_LIST_HS
             } else {
@@ -3586,13 +3778,18 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> Iso
         }
         ch.halt_channel().await?;
         let size = ch.iso_transfer_size();
-        let (transactions, dpid) = (ch.transactions, ch.iso_dpid());
-        ch.configure_channel(true, EndpointType::Isochronous, transactions as u16, size as u32, dpid);
+        let transactions = ch.transactions;
+        let bulk = Self::bulk();
+        let dpid = if bulk { ch.next_dpid().await? } else { ch.iso_dpid() };
+        ch.configure_channel(true, T::ep_type(), transactions as u16, size as u32, dpid);
         let mode = ch.dma_mode();
         let (base, slot_size, slots, interval) = (self.base, self.slot_size, self.slots, ch.interval_frames);
         let r = ch.regs;
         let index = ch.index;
-        if mode == DMA_DESC {
+        if bulk {
+            // Unlike for a single transfer, the channel goes on after a descriptor.
+            r.hcintmsk(index).modify(|w| w.set_xfrcm(true));
+        } else if mode == DMA_DESC {
             // The core services the channel in the frames of the frame list, and the
             // microframes of HCTSIZ.SCHED_INFO.
             let every = if ch.high_speed() {
@@ -3625,13 +3822,21 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> Iso
                 *ring.discard.get() = self.discard;
                 *ring.batch.get() = desc_batch(interval);
                 *ring.out.get() = false;
+                *ring.bulk.get() = bulk;
+                *ring.running.get() = false;
+                *ring.errors.get() = 0;
+                *ring.arm.get() = 0;
+                *ring.done_frame.get() = 0;
+                *ring.armed.get() = 0;
             }
             ring.head.store(0, Ordering::Relaxed);
             ring.tail.store(0, Ordering::Relaxed);
             ring.active.store(true, Ordering::Release);
             // SAFETY: interrupts are disabled, so this runs as if in the handler.
             unsafe {
-                if mode == DMA_DESC {
+                if bulk {
+                    bulk_fill(r, index, ring);
+                } else if mode == DMA_DESC {
                     ring_start_desc(r, index, ring);
                 } else {
                     ring_arm(r, index, state);
@@ -3660,7 +3865,7 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> UsbPipeRead
         if (tail + 1) % self.slots == self.state().ring.tail.load(Ordering::Relaxed) {
             return Err(PipeError::BufferOverflow);
         }
-        poll_fn(|cx| {
+        let arrival = poll_fn(|cx| {
             let state = self.state();
             state.waker.register(cx.waker());
             if self.pipe.is_removed() || state.result.load(Ordering::Acquire) & EV_DISCONNECT != 0 {
@@ -3672,9 +3877,40 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> UsbPipeRead
             if !state.ring.active.load(Ordering::Acquire) {
                 return Poll::Ready(Err(stopped_error(state)));
             }
+            // A bulk stream arms several slots at a time. Nothing comes in any more if the caller
+            // holds so many that this isn't possible.
+            // SAFETY: the interrupt handler can't run.
+            if Self::bulk()
+                && critical_section::with(|_| unsafe {
+                    *state.ring.armed.get() == 0
+                        && state.ring.head.load(Ordering::Relaxed) == tail
+                        && bulk_free_slots(&state.ring) < BULK_BATCH
+                })
+            {
+                return Poll::Ready(Err(PipeError::BufferOverflow));
+            }
             Poll::Pending
-        })
-        .await?;
+        });
+        if Self::bulk() {
+            // The last packet may have come in without an interrupt (see `bulk_fill`), so look for
+            // it from time to time, but only while there is nothing else to do.
+            const LOOK_EVERY: embassy_time::Duration = embassy_time::Duration::from_millis(1);
+            let mut arrival = core::pin::pin!(arrival);
+            while self.state().ring.head.load(Ordering::Acquire) == tail {
+                if let Ok(arrived) = embassy_time::with_timeout(LOOK_EVERY, arrival.as_mut()).await {
+                    arrived?;
+                    break;
+                }
+                critical_section::with(|_| {
+                    if self.state().ring.active.load(Ordering::Relaxed) {
+                        // SAFETY: the interrupt handler can't run, and the ring is active.
+                        unsafe { bulk_event(self.pipe.regs, self.pipe.index, self.state(), 0) };
+                    }
+                });
+            }
+        } else {
+            arrival.await?;
+        }
 
         // SAFETY: slot `tail` is filled, and the interrupt handler leaves it alone until `tail`
         // moves past it.
@@ -3711,7 +3947,17 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> UsbPipeRead
                 self.read
             }
         };
-        self.state().ring.tail.store(tail, Ordering::Release);
+        let ring = &self.state().ring;
+        ring.tail.store(tail, Ordering::Release);
+        if Self::bulk() {
+            // The channel may have halted for want of free slots, and then no interrupt arms them.
+            critical_section::with(|_| {
+                if ring.active.load(Ordering::Relaxed) {
+                    // SAFETY: the interrupt handler can't run, and the ring is active.
+                    unsafe { bulk_fill(self.pipe.regs, self.pipe.index, ring) };
+                }
+            });
+        }
     }
 }
 
@@ -3906,6 +4152,7 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Ot
                 *ring.discard.get() = discard;
                 *ring.batch.get() = desc_batch(interval);
                 *ring.out.get() = true;
+                *ring.bulk.get() = false;
             }
             ring.active.store(true, Ordering::Release);
             // SAFETY: interrupts are disabled, so this runs as if in the handler.
