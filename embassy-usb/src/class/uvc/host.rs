@@ -1515,7 +1515,6 @@ mod tests {
     }
 
     /// Checks the host driver against what the device driver sends.
-    #[cfg(feature = "device")]
     mod device_driver {
         use super::super::super::device::{
             Camera, CameraControls, Config, ControlRange, Format, Frame as DeviceFrame, PayloadTimestamp,

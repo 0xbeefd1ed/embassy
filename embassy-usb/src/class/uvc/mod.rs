@@ -160,33 +160,24 @@ pub const HEADER_ERR: u8 = 1 << 6;
 pub const HEADER_EOH: u8 = 1 << 7;
 
 /// ID of the device driver's camera terminal.
-#[cfg(feature = "device")]
 const INPUT_TERMINAL_ID: u8 = 1;
 /// ID of the device driver's processing unit.
-#[cfg(feature = "device")]
 const PROCESSING_UNIT_ID: u8 = 2;
 
 /// `dwClockFrequency` reported in stream control and VC header.
-#[cfg(feature = "device")]
 const CLOCK_FREQUENCY_HZ: u32 = 48_000_000;
 
 /// The input header lists one control byte per format, within the 255 byte descriptor limit.
-#[cfg(feature = "device")]
 const MAX_FORMATS: usize = 16;
 
 /// Frame descriptors are at most 255 bytes: 26 (frame-based) plus four per frame interval.
-#[cfg(feature = "device")]
 const MAX_FRAME_INTERVALS: usize = (255 - 26) / 4;
 
 /// Largest packet an isochronous endpoint takes without extra transactions per microframe.
-#[cfg(feature = "device")]
 const MAX_PACKET_SIZE_FULL_SPEED: u16 = 1023;
-#[cfg(feature = "device")]
 const MAX_PACKET_SIZE_HIGH_SPEED: u16 = 1024;
 /// Largest packet a bulk endpoint takes.
-#[cfg(feature = "device")]
 const MAX_BULK_PACKET_SIZE_FULL_SPEED: u16 = 64;
-#[cfg(feature = "device")]
 const MAX_BULK_PACKET_SIZE_HIGH_SPEED: u16 = 512;
 
 /// Frame interval in 100 ns units for a frame rate. Panics if `fps` is zero.
@@ -271,7 +262,6 @@ impl PixelFormat {
         }
     }
 
-    #[cfg(feature = "device")]
     const fn variable_size(self) -> bool {
         match self {
             PixelFormat::H264 => true,
@@ -281,7 +271,6 @@ impl PixelFormat {
     }
 
     /// The format named by a `VS_FORMAT_UNCOMPRESSED` descriptor.
-    #[cfg(feature = "host")]
     fn from_uncompressed(guid: [u8; 16], bits_per_pixel: u8) -> Self {
         match guid {
             GUID_YUY2 => PixelFormat::Yuy2,
@@ -292,7 +281,6 @@ impl PixelFormat {
     }
 
     /// The format named by a `VS_FORMAT_FRAME_BASED` descriptor.
-    #[cfg(feature = "host")]
     fn from_frame_based(guid: [u8; 16], bits_per_pixel: u8, variable_size: bool) -> Self {
         match guid {
             GUID_H264 => PixelFormat::H264,
@@ -436,8 +424,6 @@ impl StreamControl {
     }
 }
 
-#[cfg(feature = "device")]
 pub mod device;
 
-#[cfg(feature = "host")]
 pub mod host;
