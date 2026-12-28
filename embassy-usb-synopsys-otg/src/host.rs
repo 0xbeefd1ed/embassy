@@ -1449,9 +1449,12 @@ where
         // In DMA mode, the core keeps its per-channel DMA state at the end of the FIFO RAM, from
         // GDFIFOCFG.EPINFOBASE on. Isochronous IN of 3 × 1024 bytes per microframe then needs an
         // RX FIFO of about 700 words: with less, the core silently drops the start of some
-        // microframes' data (seen on STM32N6, with 952 words left for the FIFOs, at 696 words
-        // and not at 668). So the periodic TX FIFO only holds 512-byte packets in DMA mode.
+        // microframes' data (seen on STM32N6 at 668 words, and not at 696). So in DMA mode the
+        // periodic TX FIFO only gets what is left of that, for packets of 512 bytes at most. That
+        // is 512 bytes on the STM32N6 (952 words for all FIFOs) and 288 on the ESP32-P4 (896).
+        // Cores that are too small for this split keep the one by quarters.
         // Cores before 2.91a don't have GDFIFOCFG: it reads 0.
+        const HIGH_BANDWIDTH_RX_FIFO: u16 = 696;
         let epinfo_base = (r.gdfifocfg().read() >> 16) as u16;
         let total = if dma && epinfo_base != 0 {
             epinfo_base.min(self.instance.fifo_depth_words)
@@ -1459,7 +1462,11 @@ where
             self.instance.fifo_depth_words
         };
         let nptx_size = (total / 4).min(128);
-        let ptx_size = (total / 4).min(if dma { 128 } else { 256 });
+        let ptx_size = match total.checked_sub(nptx_size + HIGH_BANDWIDTH_RX_FIFO) {
+            // A control packet's worth is the least that is useful.
+            Some(left) if dma && left >= 16 => left.min(128),
+            _ => (total / 4).min(if dma { 128 } else { 256 }),
+        };
         let rx_size = total - nptx_size - ptx_size;
         fields.nptx_fifo_words.store(nptx_size, Ordering::Relaxed);
         fields.ptx_fifo_words.store(ptx_size, Ordering::Relaxed);
