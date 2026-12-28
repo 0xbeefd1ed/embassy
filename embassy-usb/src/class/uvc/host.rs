@@ -20,7 +20,7 @@
 //! Limits:
 //! - Only the first VideoStreaming interface of the camera is used.
 
-use embassy_usb_driver::host::{HostError, PipeError, UsbHostAllocator, UsbPipe, UsbPipeReader, pipe};
+use embassy_usb_driver::host::{HostError, PipeError, TimeoutConfig, UsbHostAllocator, UsbPipe, UsbPipeReader, pipe};
 use embassy_usb_driver::{Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointInterval, EndpointType};
 
 use super::{
@@ -316,9 +316,15 @@ impl<'d, A: UsbHostAllocator<'d> + Clone> UvcHost<'d, A> {
             enum_info.device_desc.max_packet_size0 as u16,
             EndpointInterval::NONE,
         );
-        let ctrl = alloc
+        let mut ctrl = alloc
             .alloc_pipe::<pipe::Control, pipe::InOut>(enum_info.device_address, &ep0, enum_info.split())
             .map_err(|_| UvcError::NoPipe)?;
+        // Cameras can take longer than the 50 ms of USB 2.0 §9.2.6.4 to stop or start their sensor
+        // (an Arducam 1080P takes 80 ms). Linux gives them 5 s too.
+        let mut timeout = TimeoutConfig::default();
+        timeout.data_timeout = core::time::Duration::from_secs(5);
+        timeout.no_data_timeout = core::time::Duration::from_secs(5);
+        ctrl.set_timeout(timeout);
         Ok(Self {
             alloc: alloc.clone(),
             ctrl,
