@@ -505,6 +505,17 @@ where
         }
     }
 
+    /// After a disconnect: reports a device that is connected to the port as a new connection.
+    ///
+    /// When a device drops off the bus and returns at once, for example because it restarted, the
+    /// core disables the port, but the port stays connected. Then no connect interrupt follows.
+    fn check_still_connected(&self) {
+        if self.instance.regs.hprt().read().pcsts() {
+            let port_event = &self.instance.state.fields.port_event;
+            port_event.fetch_or(PORT_EVENT_CONNECTED, Ordering::Release);
+        }
+    }
+
     /// Waits until a connection has been stable for 100 ms (USB 2.0 §7.1.7.3, TATTDB).
     ///
     /// A device can bounce on the contacts as it is plugged in, and the host must not reset the port
@@ -843,6 +854,7 @@ where
             .await;
 
             if event == PORT_EVENT_DISCONNECTED {
+                self.check_still_connected();
                 return DeviceEvent::Disconnected;
             }
 
@@ -927,6 +939,7 @@ where
 
                 _ => {
                     // Disconnected while waiting for enable; loop and wait again.
+                    self.check_still_connected();
                     return DeviceEvent::Disconnected;
                 }
             }
