@@ -100,6 +100,7 @@ VREFBUF:
 - feat: stm32/vrefbuf: enable the driver on STM32U0.
 
 USB:
+- fix: stm32/usb n6: write all of `USBPHYC_CR` (`RETENABLEN1`, `CMN`, `FSEL`, `OTGDISABLE0`) instead of only `FSEL`. The value read back could be 0, which left the PHY in retention mode: it did not clock the OTG core, so the core soft reset never finished and host mode never took effect.
 - fix: stm32/usb g5: set usb33sv when using the USB peripheral.
 - change: stm32/usb otg: a `Driver` with a high-speed PHY (`new_hs`, `new_hs_dedicated_pins`, `new_hs_ulpi`) makes a high-speed device. It needs the `high-speed` feature of embassy-usb; without it `embassy_usb::Builder::new` panics.
 - fix: stm32/usb-host: all host channels of the OTG peripheral can be used: 8, 12 or 16 depending on the chip. Before, at most as many pipes as device endpoints could be open at once.
@@ -230,6 +231,7 @@ Flash:
 - fix: the caches are flushed after program and erase operations: the `FLASH_ACR` caches (F2/F4, L4, G0/G4, C0, U0, WB, WL), the F7 ART, the ICACHE (L5, U5, U3, WBA, H5, C5) and the Cortex-M7 caches (F7, H7). The `FLASH_ACR` data cache, the F7 ART and the ICACHE are also disabled while the operation runs.
 - fix: async operations prevent the low-power executor from entering Stop mode.
 - fix: programming zeros over a word with an uncorrectable ECC error, as left behind by an interrupted program or erase, no longer panics in the NMI handler on chips that report ECC errors with an NMI.
+- add: `flash::perform_bank_swap()` (U3), in dual-bank mode.
 
 Low power:
 - fix: stm32/low-power: fail to compile on chip families with no low-power implementation, instead of building a `sleep()` that set `SLEEPDEEP` and entered whatever `PWR` happened to default to, without clearing the wake-up flags or restoring the system clock on wake-up. Implemented families are F3, F4, F7, G0, G4, L0, L1, L4, L5, U0, U3, U5, H5, WB, WBA and WL.
@@ -510,6 +512,7 @@ DAC:
 - feat: stm32/dac: type-erase DAC
 - feat: stm32/dac: add trigger trait impl
 - feat: stm32/dac: add DAC v9 (STM32C5) support
+- feat: stm32/dac: add DAC g5 (STM32G5) support
 
 OPAMP:
 - feat: stm32/opamp: allow VINM0 as bias input
