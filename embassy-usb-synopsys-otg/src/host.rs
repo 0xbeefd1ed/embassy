@@ -62,8 +62,8 @@ const DMA_DESC: u8 = 2;
 /// Alignment and size granularity of the DMA memory regions. A descriptor list must be aligned
 /// to 512 bytes (Linux' dwc2 driver allocates them like that).
 const DMA_REGION_ALIGN: usize = 512;
-/// Start of a channel's bounce buffer in its region, after its descriptor.
-const DMA_BOUNCE_OFFSET: usize = 32;
+/// Start of a channel's bounce buffer in its region, after the cache line of its descriptor.
+const DMA_BOUNCE_OFFSET: usize = DataCache::LINE;
 
 /// Descriptor DMA: offsets of a transfer's descriptor and data in the channel's DMA region.
 #[derive(Clone, Copy)]
@@ -158,6 +158,8 @@ struct IsoRing {
     gap: UnsafeCell<bool>,
     /// How the core moves the data, see [`HostStateFields::dma_mode`].
     mode: UnsafeCell<u8>,
+    /// See [`HostStateFields::data_cache`].
+    cache: UnsafeCell<&'static DataCache>,
     /// Descriptor DMA: the descriptor list, `n_desc` descriptors of two words, indexed by
     /// (micro)frame number.
     desc: UnsafeCell<*mut u32>,
@@ -194,6 +196,7 @@ impl IsoRing {
             halting: UnsafeCell::new(false),
             gap: UnsafeCell::new(false),
             mode: UnsafeCell::new(DMA_NONE),
+            cache: UnsafeCell::new(&DataCache::DEFAULT),
             desc: UnsafeCell::new(core::ptr::null_mut()),
             n_desc: UnsafeCell::new(0),
             discard: UnsafeCell::new(core::ptr::null_mut()),
@@ -228,10 +231,23 @@ struct HostStateFields {
     /// then a region of `dma_region_size` bytes per channel.
     dma_base: AtomicPtr<u8>,
     dma_region_size: AtomicUsize,
+    /// How to keep the CPU's data cache in step with the DMA. Never null.
+    data_cache: AtomicPtr<DataCache>,
     /// Sizes of the non-periodic and periodic TX FIFOs in words, 0 before the host is
     /// initialized.
     nptx_fifo_words: AtomicU16,
     ptx_fifo_words: AtomicU16,
+}
+
+impl HostStateFields {
+    fn cache(&self) -> &'static DataCache {
+        // SAFETY: only ever set from a `&'static DataCache`.
+        unsafe { &*self.data_cache.load(Ordering::Relaxed) }
+    }
+
+    fn set_cache(&self, cache: &'static DataCache) {
+        self.data_cache.store(cache as *const _ as *mut _, Ordering::Relaxed);
+    }
 }
 
 /// Storage object for USB host driver state. Create one per OTG instance.
@@ -271,6 +287,7 @@ where
                 dma_mode: AtomicU8::new(DMA_NONE),
                 dma_base: AtomicPtr::new(core::ptr::null_mut()),
                 dma_region_size: AtomicUsize::new(0),
+                data_cache: AtomicPtr::new(&DataCache::DEFAULT as *const _ as *mut _),
                 nptx_fifo_words: AtomicU16::new(0),
                 ptx_fifo_words: AtomicU16::new(0),
             },
@@ -737,7 +754,7 @@ unsafe fn ring_arm(r: Otg, ch: usize, state: &ChannelState) {
         if dma {
             // The slot is free, so whatever the cache holds of it is stale. Slots are whole
             // cache lines (see `OtgPipeReader::new`).
-            dcache::invalidate(slot, *ring.slot_size.get() as usize);
+            (*ring.cache.get()).invalidate(slot, *ring.slot_size.get() as usize);
             r.hcdma(ch)
                 .write_value(crate::otg_v1::regs::Hcdma(slot.add(SLOT_HEADER) as u32));
         }
@@ -811,7 +828,7 @@ unsafe fn ring_event_dma(r: Otg, ch: usize, state: &ChannelState, events: u16) {
             let len = size.saturating_sub(r.hctsiz(ch).read().xfrsiz());
             let slot = buffer.sub(SLOT_HEADER);
             // Drop what the CPU may have fetched while the DMA wrote.
-            dcache::invalidate(slot, *ring.slot_size.get() as usize);
+            (*ring.cache.get()).invalidate(slot, *ring.slot_size.get() as usize);
             let gap = if core::mem::take(&mut *ring.gap.get()) {
                 SLOT_GAP
             } else {
@@ -869,7 +886,7 @@ unsafe fn ring_fill_desc(ring: &IsoRing) {
                 *ring.arm.get() = (arm + 1) % slots;
                 let slot = (*ring.base.get()).add(arm as usize * slot_size);
                 // The slot is free, so whatever the cache holds of it is stale.
-                dcache::invalidate(slot, slot_size);
+                (*ring.cache.get()).invalidate(slot, slot_size);
                 slot.add(SLOT_HEADER)
             } else {
                 *ring.discard.get()
@@ -882,7 +899,7 @@ unsafe fn ring_fill_desc(ring: &IsoRing) {
             let d = ring_desc(ring, frame);
             d.add(1).write_volatile(buf as u32);
             d.write_volatile(DESC_A | ioc | size);
-            dcache::clean(d as *const u8, 8);
+            (*ring.cache.get()).clean(d as *const u8, 8);
             *ring.armed.get() = n + 1;
         }
     }
@@ -910,7 +927,7 @@ unsafe fn ring_retire_desc(r: Otg, state: &ChannelState, all: bool) -> bool {
         while *ring.armed.get() > 0 {
             let frame = *ring.done_frame.get();
             let d = ring_desc(ring, frame);
-            dcache::invalidate(d as *const u8, 8);
+            (*ring.cache.get()).invalidate(d as *const u8, 8);
             let status = d.read_volatile();
             let buf = d.add(1).read_volatile() as *mut u8;
             let done = status & DESC_A == 0;
@@ -934,7 +951,7 @@ unsafe fn ring_retire_desc(r: Otg, state: &ChannelState, all: bool) -> bool {
                     let len = size - (status & DESC_ISO_NBYTES_MASK).min(size);
                     // Drop what the CPU may have fetched of the packet while the DMA wrote. The
                     // rest of the slot isn't the packet's: arming the slot invalidated it all.
-                    dcache::invalidate(slot, SLOT_HEADER + len as usize);
+                    (*ring.cache.get()).invalidate(slot, SLOT_HEADER + len as usize);
                     len
                 } else {
                     0
@@ -989,7 +1006,7 @@ unsafe fn ring_fill_desc_out(ring: &IsoRing) {
             let d = ring_desc(ring, frame);
             d.add(1).write_volatile(buf as u32);
             d.write_volatile(DESC_A | ioc | len);
-            dcache::clean(d as *const u8, 8);
+            (*ring.cache.get()).clean(d as *const u8, 8);
             *ring.armed.get() = n + 1;
         }
     }
@@ -1012,7 +1029,7 @@ unsafe fn ring_retire_desc_out(r: Otg, state: &ChannelState, all: bool) -> bool 
         while *ring.armed.get() > 0 {
             let frame = *ring.done_frame.get();
             let d = ring_desc(ring, frame);
-            dcache::invalidate(d as *const u8, 8);
+            (*ring.cache.get()).invalidate(d as *const u8, 8);
             let status = d.read_volatile();
             let buf = d.add(1).read_volatile() as *mut u8;
             if status & DESC_A != 0 && !all {
@@ -1047,7 +1064,7 @@ unsafe fn ring_start_desc(r: Otg, ch: usize, ring: &IsoRing) {
         for i in 0..n_desc as usize * 2 {
             desc.add(i).write_volatile(0);
         }
-        dcache::clean(desc as *const u8, n_desc as usize * 8);
+        (*ring.cache.get()).clean(desc as *const u8, n_desc as usize * 8);
 
         // Start at a batch boundary, a millisecond ahead at high speed: whole cache lines of
         // descriptors the core hasn't looked at yet.
@@ -1194,7 +1211,7 @@ unsafe fn frame_list_update<M: SharedRawMutex>(
                 break;
             }
         }
-        dcache::clean(list as *const u8, FRAME_LIST_LEN * 4);
+        state.fields.cache().clean(list as *const u8, FRAME_LIST_LEN * 4);
     });
 }
 
@@ -1246,6 +1263,7 @@ where
         let fields = &instance.state.fields;
         fields.dma_base.store(core::ptr::null_mut(), Ordering::Relaxed);
         fields.dma_region_size.store(0, Ordering::Relaxed);
+        fields.set_cache(&DataCache::DEFAULT);
         Self {
             instance,
             inited: false,
@@ -1258,7 +1276,7 @@ where
     ///
     /// `buffer` holds the frame list of the periodic schedule (512 bytes), and one region per
     /// host channel, of the rest divided evenly and in multiples of 512 bytes. A region holds
-    /// the channel's DMA descriptor (32 bytes), and the bounce buffer the DMA reads from and
+    /// the channel's DMA descriptor (64 bytes), and the bounce buffer the DMA reads from and
     /// writes to for every transfer but isochronous IN streams, which it receives into the
     /// stream's ring directly. The bounce buffer must hold the max packet size of the channel's
     /// pipe: 512 bytes for high-speed bulk pipes, up to 1024 for high-speed interrupt pipes, so
@@ -1270,7 +1288,8 @@ where
     ///
     /// `buffer`, and the rings of isochronous IN streams, must be in memory the core's DMA can
     /// reach: not in the DTCM of an STM32H7, for example. On Cortex-M cores with a data cache,
-    /// the driver cleans and invalidates the cache lines of the memory it hands to the DMA.
+    /// the driver cleans and invalidates the cache lines of the memory it hands to the DMA. Other
+    /// CPUs with a data cache need [`with_data_cache`](Self::with_data_cache) too.
     ///
     /// In descriptor DMA mode, isochronous pipes only stream ([`UsbPipe::into_reader`],
     /// [`UsbPipe::into_writer`]): their `request_in` and `request_out` return
@@ -1287,6 +1306,20 @@ where
         let fields = &self.instance.state.fields;
         fields.dma_base.store(buffer.as_mut_ptr(), Ordering::Relaxed);
         fields.dma_region_size.store(size, Ordering::Relaxed);
+        self
+    }
+
+    /// Keep the CPU's data cache in step with the DMA of [`with_dma`](Self::with_dma) through
+    /// `cache`, on CPUs whose cache the driver doesn't know itself. It knows that of Cortex-M.
+    ///
+    /// # Panics
+    /// If the host has already started.
+    pub fn with_data_cache(self, cache: &'static DataCache) -> Self {
+        assert!(
+            !self.inited,
+            "otg-host: the data cache must be set up before the host starts"
+        );
+        self.instance.state.fields.set_cache(cache);
         self
     }
 
@@ -1433,7 +1466,7 @@ where
                 // SAFETY: the frame list is the start of the DMA memory, which the host owns.
                 unsafe { list.add(i).write_volatile(0) };
             }
-            dcache::clean(list as *const u8, FRAME_LIST_LEN * 4);
+            fields.cache().clean(list as *const u8, FRAME_LIST_LEN * 4);
             r.hflbaddr().write(|w| w.set_hflbaddr(list as u32));
             r.hcfg().modify(|w| {
                 w.set_descdma(true);
@@ -2502,7 +2535,7 @@ where
             self.halt_channel().await?;
             // SAFETY: the bounce buffer is this channel's, the channel is halted, and `len` fits.
             unsafe { core::ptr::copy_nonoverlapping(data[offset..].as_ptr(), bounce, len) };
-            dcache::clean(bounce, len);
+            self.state.fields.cache().clean(bounce, len);
 
             // Packets of this chunk the device has acknowledged.
             let mut done = 0;
@@ -2602,7 +2635,7 @@ where
             }
             self.halt_channel().await?;
             // Dirty lines would overwrite what the DMA writes once they're evicted.
-            dcache::invalidate(bounce, xfer);
+            self.state.fields.cache().invalidate(bounce, xfer);
             self.configure_channel(true, ep_type, pkts as u16, xfer as u32, dpid);
             self.set_dma_address(bounce);
             self.enable_channel();
@@ -2645,7 +2678,7 @@ where
 
             if n > 0 {
                 // Drop what the CPU may have fetched while the DMA wrote.
-                dcache::invalidate(bounce, n);
+                self.state.fields.cache().invalidate(bounce, n);
                 if n > want {
                     return Err(PipeError::BufferOverflow);
                 }
@@ -2702,7 +2735,7 @@ where
             desc.add(1).write_volatile(data as u32);
             desc.write_volatile(DESC_A | DESC_IOC | DESC_EOL | if setup { DESC_SUP } else { 0 } | len as u32);
         }
-        dcache::clean(desc as *const u8, 8);
+        self.state.fields.cache().clean(desc as *const u8, 8);
         self.configure_channel(dir_in, ep_type, 1, 0, dpid);
 
         // The (micro)frames of the periodic schedule, and the frame list entries.
@@ -2733,7 +2766,7 @@ where
             // SAFETY: as above.
             unsafe { frame_list_update(&self.state, ch, first, every, false) };
         }
-        dcache::invalidate(desc as *const u8, 8);
+        self.state.fields.cache().invalidate(desc as *const u8, 8);
         // SAFETY: the core is done with the descriptor.
         let status = unsafe { desc.read_volatile() };
         Ok((events, status))
@@ -2800,7 +2833,7 @@ where
             self.halt_channel().await?;
             // SAFETY: the region is this channel's, the channel is halted, and `len` fits.
             unsafe { core::ptr::copy_nonoverlapping(data[offset..].as_ptr(), bounce, len) };
-            dcache::clean(bounce, len);
+            self.state.fields.cache().clean(bounce, len);
 
             let (events, status) = self.run_desc(ep_type, false, layout, len, dpid).await?;
             match Self::classify_desc_events(events, status) {
@@ -2871,7 +2904,7 @@ where
             let bounce = self.dma_region().wrapping_add(layout.data);
             self.halt_channel().await?;
             // Dirty lines would overwrite what the DMA writes once they're evicted.
-            dcache::invalidate(bounce, xfer);
+            self.state.fields.cache().invalidate(bounce, xfer);
 
             let (events, status) = self.run_desc(ep_type, true, layout, xfer, dpid).await?;
             match Self::classify_desc_events(events, status) {
@@ -2880,7 +2913,7 @@ where
                     let n = xfer - ((status & DESC_NBYTES_MASK) as usize).min(xfer);
                     if n > 0 {
                         // Drop what the CPU may have fetched while the DMA wrote.
-                        dcache::invalidate(bounce, n);
+                        self.state.fields.cache().invalidate(bounce, n);
                         if n > want {
                             return Err(PipeError::BufferOverflow);
                         }
@@ -3485,7 +3518,7 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> Iso
     fn new(pipe: Channel<'d, T, D, M>, ring: &'r mut [u8]) -> Result<Self, HostError> {
         // Slot headers are written as words. In DMA mode, a slot is whole cache lines, so
         // invalidating it doesn't touch its neighbors.
-        let align = if pipe.dma() { dcache::LINE } else { 4 };
+        let align = if pipe.dma() { DataCache::LINE } else { 4 };
         let slot_size = (SLOT_HEADER + pipe.iso_transfer_size() as usize).next_multiple_of(align);
 
         // Descriptor DMA: the descriptor list goes first, aligned to its size, then the buffer
@@ -3579,6 +3612,7 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsIn, M: SharedRawMutex> Iso
                 *ring.halting.get() = false;
                 *ring.gap.get() = false;
                 *ring.mode.get() = mode;
+                *ring.cache.get() = ch.state.fields.cache();
                 *ring.desc.get() = self.desc;
                 *ring.n_desc.get() = self.n_desc;
                 *ring.discard.get() = self.discard;
@@ -3778,7 +3812,7 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Ot
             return Ok(stream);
         }
         let pipe = &stream.pipe;
-        let slot_size = (SLOT_HEADER + pipe.iso_transfer_size() as usize).next_multiple_of(dcache::LINE);
+        let slot_size = (SLOT_HEADER + pipe.iso_transfer_size() as usize).next_multiple_of(DataCache::LINE);
         let n_desc = if pipe.high_speed() {
             DESC_LIST_HS
         } else {
@@ -3792,7 +3826,7 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Ot
         // slots.
         let list = n_desc as usize * 8;
         let skip = ring.as_ptr().align_offset(list);
-        let head = skip + list + dcache::LINE;
+        let head = skip + list + DataCache::LINE;
         if ring.len() < head {
             return Err(HostError::InsufficientMemory);
         }
@@ -3859,6 +3893,7 @@ impl<'d, 'r, T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Ot
                 *ring.halting.get() = false;
                 *ring.gap.get() = false;
                 *ring.mode.get() = DMA_DESC;
+                *ring.cache.get() = self.pipe.state.fields.cache();
                 *ring.desc.get() = desc;
                 *ring.n_desc.get() = n_desc;
                 *ring.discard.get() = discard;
@@ -3928,7 +3963,7 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> UsbPipeWri
             let slot = self.base.add(head as usize * self.slot_size as usize);
             let len = fill(core::slice::from_raw_parts_mut(slot.add(SLOT_HEADER), max_len)).min(max_len);
             (slot as *mut u32).write(len as u32);
-            dcache::clean(slot, SLOT_HEADER + len);
+            self.pipe.state.fields.cache().clean(slot, SLOT_HEADER + len);
         }
         ring.head.store((head + 1) % slots, Ordering::Release);
         Ok(())
@@ -3996,51 +4031,77 @@ impl<T: pipe::IsBulkOrIsochronous, D: pipe::IsOut, M: SharedRawMutex> Drop for O
 
 const FRAME_MASK: u16 = 0x3fff;
 
-/// Data cache maintenance for memory the core's DMA reads or writes.
-///
-/// Cortex-M7 and Cortex-M55 cores can have a data cache, which the DMA doesn't see. The
-/// operations work on whole 32-byte lines, the line size of both, and do nothing while the
-/// cache is off (SCB CCR.DC, which reads 0 on cores without one) or on other architectures.
-mod dcache {
-    /// Cache line size, and the alignment of what the DMA writes to.
-    pub(super) const LINE: usize = 32;
+/// Data cache maintenance for the memory that the core's DMA reads or writes, on CPUs whose
+/// data cache the DMA doesn't see. See [`OtgHost::with_data_cache`].
+pub struct DataCache {
+    /// Writes the lines that cover the bytes back to memory, so that the DMA reads what the CPU
+    /// wrote. They have to be there when this returns.
+    ///
+    /// Gets an address and a length in bytes, both multiples of 64.
+    pub clean: unsafe fn(*const u8, usize),
+    /// Discards the lines that cover the bytes, so that the CPU reads what the DMA wrote.
+    ///
+    /// Gets an address and a length in bytes, both multiples of 64.
+    pub invalidate: unsafe fn(*const u8, usize),
+}
+
+impl DataCache {
+    /// The longest cache line that is supported, and the alignment of what the DMA writes to.
+    const LINE: usize = 64;
 
     #[cfg(target_arch = "arm")]
-    fn by_line(op: usize, ptr: *const u8, len: usize) {
-        const CCR: *const u32 = 0xE000_ED14usize as _;
-        // SAFETY: CCR is readable on every M-profile core, and the cache maintenance registers
-        // exist where CCR.DC can be set.
-        unsafe {
-            if len == 0 || CCR.read_volatile() & (1 << 16) == 0 {
-                return;
-            }
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            let end = ptr as usize + len;
-            let mut addr = ptr as usize & !(LINE - 1);
-            while addr < end {
-                (op as *mut u32).write_volatile(addr as u32);
-                addr += LINE;
-            }
-            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
+    const DEFAULT: Self = Self {
+        clean: |ptr, len| cortex_m_cache_op(0xE000_EF68, ptr, len), // DCCMVAC
+        invalidate: |ptr, len| cortex_m_cache_op(0xE000_EF5C, ptr, len), // DCIMVAC
+    };
+    #[cfg(not(target_arch = "arm"))]
+    const DEFAULT: Self = Self {
+        clean: |_, _| {},
+        invalidate: |_, _| {},
+    };
+
+    fn on_lines(op: unsafe fn(*const u8, usize), ptr: *const u8, len: usize) {
+        if len == 0 {
+            return;
         }
+        let skipped = ptr as usize % Self::LINE;
+        // SAFETY: all of the driver's DMA memory is whole lines, so this doesn't touch the
+        // memory of others.
+        unsafe { op(ptr.wrapping_sub(skipped), (skipped + len).next_multiple_of(Self::LINE)) }
     }
 
-    /// Writes the lines covering `ptr..ptr + len` back to memory, so the DMA reads what the CPU
-    /// wrote.
-    pub(super) fn clean(ptr: *const u8, len: usize) {
-        #[cfg(target_arch = "arm")]
-        by_line(0xE000_EF68, ptr, len); // DCCMVAC
-        #[cfg(not(target_arch = "arm"))]
-        let _ = (ptr, len);
+    /// Makes the DMA see what the CPU wrote to `ptr..ptr + len`.
+    fn clean(&self, ptr: *const u8, len: usize) {
+        Self::on_lines(self.clean, ptr, len);
     }
 
-    /// Discards the lines covering `ptr..ptr + len`, so the CPU reads what the DMA wrote. Other
-    /// data in those lines is lost too.
-    pub(super) fn invalidate(ptr: *const u8, len: usize) {
-        #[cfg(target_arch = "arm")]
-        by_line(0xE000_EF5C, ptr, len); // DCIMVAC
-        #[cfg(not(target_arch = "arm"))]
-        let _ = (ptr, len);
+    /// Makes the CPU see what the DMA wrote to `ptr..ptr + len`. Other data that the CPU wrote to
+    /// those lines is lost.
+    fn invalidate(&self, ptr: *const u8, len: usize) {
+        Self::on_lines(self.invalidate, ptr, len);
+    }
+}
+
+/// Writes the address of every cache line in `ptr..ptr + len` to the cache maintenance register
+/// at `op`.
+///
+/// Cortex-M7 and Cortex-M55 cores can have a data cache, with lines of 32 bytes. This does
+/// nothing while the cache is off (SCB CCR.DC, which reads 0 on cores without one).
+#[cfg(target_arch = "arm")]
+fn cortex_m_cache_op(op: usize, ptr: *const u8, len: usize) {
+    const LINE: usize = 32;
+    const CCR: *const u32 = 0xE000_ED14usize as _;
+    // SAFETY: CCR is readable on every M-profile core, and the cache maintenance registers
+    // exist where CCR.DC can be set.
+    unsafe {
+        if CCR.read_volatile() & (1 << 16) == 0 {
+            return;
+        }
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for addr in (ptr as usize..ptr as usize + len).step_by(LINE) {
+            (op as *mut u32).write_volatile(addr as u32);
+        }
+        core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
     }
 }
 
